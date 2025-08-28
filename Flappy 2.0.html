@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1" />
+<title>Flappy — UNPILAR / DAAD</title>
+<style>
+  :root{
+    --bg1:#0f172a; --bg2:#1f2937; --card:#0b1220; --text:#e5e7eb; --muted:#94a3b8; --accent:#22d3ee; --accent2:#a78bfa;
+  }
+  *{box-sizing:border-box} html,body{height:100%}
+  body{
+    margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,Ubuntu;
+    background:linear-gradient(135deg,var(--bg1),var(--bg2)); color:var(--text);
+    display:grid; place-items:center; padding:16px;
+    touch-action:manipulation; -webkit-tap-highlight-color:transparent;
+  }
+  .wrap{width:min(800px,96vw)}
+  .card{
+    background:rgba(11,18,32,.88); border:1px solid rgba(255,255,255,.08);
+    border-radius:16px; padding:14px 14px 10px; box-shadow:0 10px 30px rgba(0,0,0,.35);
+  }
+  header{display:flex; gap:10px; align-items:center; justify-content:space-between; flex-wrap:wrap; margin-bottom:10px}
+  h1{margin:0; font-size:clamp(20px,4vw,28px)}
+  .sub{color:var(--muted)}
+  .btn{
+    border:1px solid rgba(255,255,255,.12); background:#0b1220; color:var(--text);
+    padding:8px 12px; border-radius:10px; cursor:pointer; font-weight:600;
+  }
+  .btn:hover{background:#0e1628}
+  canvas{width:100%; height:auto; display:block; background:linear-gradient(180deg,#0ea5e9,#22c55e);}
+  footer{margin-top:8px; text-align:center; color:var(--muted); font-size:14px}
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <header>
+        <div>
+          <h1>Flappy — UNPILAR / DAAD</h1>
+          <div class="sub">Tocá / clic / barra espaciadora para volar</div>
+        </div>
+        <div style="display:flex; gap:8px; align-items:center;">
+          <button id="btnPause" class="btn">⏸ Pausa</button>
+          <button id="btnReset" class="btn">🔄 Reiniciar</button>
+        </div>
+      </header>
+      <canvas id="game" width="480" height="720" aria-label="Juego Flappy"></canvas>
+      <footer>© Universidad Nacional de Pilar — DAAD</footer>
+    </div>
+  </div>
+
+<script>
+(() => {
+  // ====== Canvas & escala para pantallas HiDPI ======
+  const cvs = document.getElementById('game');
+  const ctx = cvs.getContext('2d');
+  function resizeCanvas(){
+    const dpr = Math.max(1, Math.min(2, window.devicePixelRatio || 1));
+    const cssW = Math.min(480, document.querySelector('.wrap').clientWidth - 28);
+    const cssH = cssW * 1.5; // 320x480 -> 480x720 ratio
+    cvs.style.width = cssW + 'px';
+    cvs.style.height = cssH + 'px';
+    cvs.width = Math.round(cssW * dpr);
+    cvs.height = Math.round(cssH * dpr);
+    scale = dpr;
+  }
+  let scale = 1;
+  resizeCanvas();
+  window.addEventListener('resize', resizeCanvas);
+
+  // ====== Estado del juego ======
+  const state = {
+    started:false, paused:false, over:false,
+    score:0, best:0, t:0,
+  };
+  try {
+    state.best = parseInt(localStorage.getItem('flappy_unpilar_daad_best')||'0',10);
+  } catch { state.best = 0; }
+
+  // Mundo
+  const G = 1600;           // gravedad px/s^2 (en coordenadas reales de canvas)
+  const FLAP = -520;        // impulso px/s
+  const PIPE_GAP = 230;     // hueco entre tubos
+  const PIPE_W = 110;
+  const PIPE_SPACING = 340; // distancia horizontal entre tubos
+  const GROUND_H = 90;      // césped
+  const BIRD_R = 22;        // radio del "pájaro"
+  const SCROLL = 200;       // velocidad lateral px/s
+
+  // Entidades
+  let bird, pipes, lastSpawnX, cameraX;
+  function resetGame() {
+    state.started = false; state.paused = false; state.over = false; state.score = 0; state.t = 0;
+    cameraX = 0;
+    bird = { x: cvs.width*0.3, y: cvs.height*0.5, vy:0, rot:0 };
+    pipes = [];
+    lastSpawnX = 0;
+  }
+  resetGame();
+
+  // ====== Utilidades ======
+  function rnd(min,max){ return Math.random()*(max-min)+min; }
+  function circleRectCollide(cx,cy,cr, rx,ry,rw,rh){
+    const nx = Math.max(rx, Math.min(cx, rx+rw));
+    const ny = Math.max(ry, Math.min(cy, ry+rh));
+    const dx = cx-nx, dy = cy-ny;
+    return (dx*dx + dy*dy) <= cr*cr;
+  }
+
+  // ====== Entrada ======
+  const btnPause = document.getElementById('btnPause');
+  const btnReset = document.getElementById('btnReset');
+  function flap(){
+    if (state.over) return;
+    if (!state.started){ state.started = true; }
+    bird.vy = FLAP;
+  }
+  btnPause.onclick = () => { if (state.started && !state.over){ state.paused = !state.paused; } };
+  btnReset.onclick = () => { resetGame(); };
+
+  window.addEventListener('keydown', (e)=>{
+    if (e.code === 'Space') { e.preventDefault(); flap(); }
+    if (e.code === 'KeyP') { if (state.started && !state.over){ state.paused = !state.paused; } }
+    if (e.code === 'KeyR') { resetGame(); }
+  }, {passive:false});
+  cvs.addEventListener('pointerdown', flap);
+  cvs.addEventListener('touchstart', e=>e.preventDefault(), {passive:false});
+
+  // ====== Bucle ======
+  let last = performance.now();
+  function loop(now){
+    const dt = Math.min(0.032, (now-last)/1000); // máx 32ms
+    last = now;
+    if (state.started && !state.paused && !state.over) update(dt);
+    draw();
+    requestAnimationFrame(loop);
+  }
+  requestAnimationFrame(loop);
+
+  function update(dt){
+    state.t += dt;
+    // Spawn de tubos (cada vez que la cámara avanzó)
+    if ( (cameraX - lastSpawnX) > PIPE_SPACING*scale ){
+      lastSpawnX = cameraX;
+      // altura aleatoria del hueco
+      const spaceY = rnd( (120*scale), (cvs.height - GROUND_H*scale - 120*scale - PIPE_GAP*scale) );
+      const x = cvs.width + 80*scale + cameraX;
+      pipes.push({ x, top:{x, y:0, w:PIPE_W*scale, h:spaceY}, bottom:{x, y:spaceY+PIPE_GAP*scale, w:PIPE_W*scale, h:(cvs.height - GROUND_H*scale) - (spaceY+PIPE_GAP*scale) }, passed:false });
+    }
+
+    // Mover tubos y cámara
+    cameraX += SCROLL*scale*dt;
+    for (const p of pipes) { p.x -= SCROLL*scale*dt; p.top.x = p.bottom.x = p.x; }
+    //Eliminar tubos fuera de pantalla
+    while (pipes.length && pipes[0].x + PIPE_W*scale < -80*scale) pipes.shift();
+
+    // Física del pájaro
+    bird.vy += G*scale*dt;
+    bird.y += bird.vy*dt;
+    bird.rot = Math.atan2(bird.vy, 280*scale);
+
+    // Colisiones con suelo/techo
+    const topLimit = 0 + 20*scale;
+    const floorY = cvs.height - GROUND_H*scale;
+    if (bird.y - BIRD_R*scale < topLimit) { bird.y = topLimit + BIRD_R*scale; bird.vy = 0; }
+    if (bird.y + BIRD_R*scale > floorY) { bird.y = floorY - BIRD_R*scale; endGame(); return; }
+
+    // Colisiones con tubos + score
+    for (const p of pipes){
+      const hitTop = circleRectCollide(bird.x, bird.y, BIRD_R*scale, p.top.x, p.top.y, p.top.w, p.top.h);
+      const hitBot = circleRectCollide(bird.x, bird.y, BIRD_R*scale, p.bottom.x, p.bottom.y, p.bottom.w, p.bottom.h);
+      if (hitTop || hitBot){ endGame(); return; }
+      // sumar punto cuando pasamos el borde derecho del tubo
+      if (!p.passed && p.x + p.top.w < bird.x){
+        p.passed = true; state.score++;
+        if (state.score > state.best){
+          state.best = state.score;
+          try { localStorage.setItem('flappy_unpilar_daad_best', String(state.best)); } catch {}
+        }
+      }
+    }
+  }
+
+  function endGame(){
+    state.over = true;
+    setTimeout(()=>{ /* pequeña pausa para no tocar accidentalmente */ }, 150);
+  }
+
+  // ====== Dibujo ======
+  function draw(){
+    // Cielo degradado anim leve
+    const g = ctx.createLinearGradient(0,0,0,cvs.height);
+    g.addColorStop(0, '#60a5fa'); g.addColorStop(.5, '#34d399'); g.addColorStop(1, '#22c55e');
+    ctx.fillStyle = g; ctx.fillRect(0,0,cvs.width,cvs.height);
+
+    // Parallax montañas
+    drawHills(0.2, '#0ea5e9');
+    drawHills(0.5, '#0ea37a');
+
+    // Suelo
+    ctx.fillStyle = '#14532d';
+    ctx.fillRect(0, cvs.height - GROUND_H*scale, cvs.width, GROUND_H*scale);
+    ctx.fillStyle = '#166534';
+    for (let x = -((cameraX/4)%40)*scale; x < cvs.width; x+=40*scale){
+      ctx.fillRect(x, cvs.height - (GROUND_H-10)*scale, 20*scale, 8*scale);
+    }
+
+    // Tubos
+    for (const p of pipes){
+      drawPipe(p.top.x, p.top.y, p.top.w, p.top.h);
+      drawPipe(p.bottom.x, p.bottom.y, p.bottom.w, p.bottom.h);
+    }
+
+    // Pájaro
+    drawBird();
+
+    // UI
+    ctx.textAlign = 'center';
+    if (!state.started){
+      drawBanner("Tocá para empezar", "UNPILAR • DAAD");
+    } else if (state.paused){
+      drawBanner("PAUSA", "Toque/Barra para continuar");
+    } else if (state.over){
+      drawBanner("Gracias por jugar", "Universidad Nacional de Pilar • DAAD");
+      drawSmall(`Puntaje: ${state.score}  •  Récord: ${state.best}  —  [R] Reiniciar`, cvs.height*0.72);
+    }
+
+    // Score live
+    if (state.started && !state.over){
+      ctx.font = `${Math.round(40*scale)}px Impact, system-ui`;
+      ctx.fillStyle = 'rgba(255,255,255,.92)';
+      ctx.strokeStyle = 'rgba(0,0,0,.4)';
+      ctx.lineWidth = 8*scale;
+      ctx.strokeText(String(state.score), cvs.width/2, 80*scale);
+      ctx.fillText(String(state.score), cvs.width/2, 80*scale);
+    }
+  }
+
+  function drawBird(){
+    const {x,y,rot} = bird;
+    ctx.save();
+    ctx.translate(x,y);
+    ctx.rotate(rot*0.35);
+    // cuerpo
+    ctx.fillStyle = '#fde68a';
+    ctx.beginPath(); ctx.arc(0,0, BIRD_R*scale, 0, Math.PI*2); ctx.fill();
+    // ala
+    ctx.fillStyle = '#fbbf24';
+    ctx.beginPath(); ctx.arc(-6*scale,0, BIRD_R*0.6*scale, 0, Math.PI*2); ctx.fill();
+    // ojo
+    ctx.fillStyle = '#fff';
+    ctx.beginPath(); ctx.arc(8*scale,-6*scale, BIRD_R*0.35*scale, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle = '#111';
+    ctx.beginPath(); ctx.arc(8*scale,-6*scale, BIRD_R*0.17*scale, 0, Math.PI*2); ctx.fill();
+    // pico
+    ctx.fillStyle = '#fb7185';
+    ctx.beginPath();
+    ctx.moveTo(BIRD_R*0.9*scale,-2*scale);
+    ctx.lineTo(BIRD_R*1.35*scale,0);
+    ctx.lineTo(BIRD_R*0.9*scale,2*scale);
+    ctx.closePath(); ctx.fill();
+    ctx.restore();
+  }
+
+  function drawPipe(x,y,w,h){
+    // tubo con “bisel” simple
+    const r = 12*scale;
+    ctx.save();
+    const grd = ctx.createLinearGradient(x,0,x+w,0);
+    grd.addColorStop(0,'#065f46'); grd.addColorStop(1,'#10b981');
+    ctx.fillStyle = grd;
+    roundRect(x,y,w,h,r); ctx.fill();
+
+    // borde
+    ctx.strokeStyle = 'rgba(0,0,0,.35)'; ctx.lineWidth = 3*scale;
+    roundRect(x,y,w,h,r); ctx.stroke();
+
+    // tapa
+    ctx.fillStyle = '#34d399';
+    ctx.fillRect(x-6*scale, y-14*scale, w+12*scale, 14*scale);
+    ctx.restore();
+  }
+  function roundRect(x,y,w,h,r){
+    ctx.beginPath();
+    ctx.moveTo(x+r,y);
+    ctx.arcTo(x+w,y,x+w,y+h,r);
+    ctx.arcTo(x+w,y+h,x,y+h,r);
+    ctx.arcTo(x,y+h,x,y,r);
+    ctx.arcTo(x,y,x+w,y,r);
+    ctx.closePath();
+  }
+
+  function drawHills(speed, color){
+    const yBase = cvs.height - (GROUND_H+60)*scale;
+    ctx.fillStyle = color;
+    ctx.beginPath();
+    ctx.moveTo(0, cvs.height);
+    for (let x=0; x<=cvs.width; x+=8*scale){
+      const px = (x + (cameraX*speed)% (cvs.width)) ;
+      const h = 20*scale*Math.sin((x+cameraX*speed)/140) + 40*scale*Math.sin((x+cameraX*speed)/260);
+      ctx.lineTo((px)%cvs.width, yBase - h);
+    }
+    ctx.lineTo(cvs.width, cvs.height); ctx.closePath(); ctx.fill();
+  }
+
+  function drawBanner(title, subtitle){
+    const w = Math.min(cvs.width*0.86, 520*scale);
+    const h = 160*scale;
+    const x = (cvs.width - w)/2;
+    const y = cvs.height*0.28;
+    // panel
+    ctx.fillStyle = 'rgba(11,18,32,.85)';
+    ctx.strokeStyle = 'rgba(255,255,255,.12)'; ctx.lineWidth = 2*scale;
+    roundRect(x,y,w,h,16*scale); ctx.fill(); ctx.stroke();
+    // texto
+    ctx.textAlign='center';
+    ctx.fillStyle = '#e5e7eb';
+    ctx.font = `${Math.round(28*scale)}px system-ui,Segoe UI,Roboto`;
+    ctx.fillText(title, cvs.width/2, y + 56*scale);
+    ctx.fillStyle = '#94a3b8';
+    ctx.font = `${Math.round(16*scale)}px system-ui,Segoe UI,Roboto`;
+    ctx.fillText(subtitle, cvs.width/2, y + 92*scale);
+  }
+  function drawSmall(text, y){
+    ctx.textAlign='center';
+    ctx.fillStyle = '#e5e7eb';
+    ctx.font = `${Math.round(16*scale)}px system-ui,Segoe UI,Roboto`;
+    ctx.fillText(text, cvs.width/2, y);
+  }
+})();
+</script>
+</body>
+</html>
